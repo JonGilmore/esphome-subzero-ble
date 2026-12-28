@@ -181,8 +181,10 @@ void ApplianceBase::publish_data_age_() {
 }
 
 void ApplianceBase::press_connect() {
+  const bool was_connected = transport_.connected();
   hub()->press_connect();
-  transport_.connect();
+  if (!was_connected)
+    transport_.connect();
 }
 
 void ApplianceBase::press_disconnect() { transport_.disconnect(); }

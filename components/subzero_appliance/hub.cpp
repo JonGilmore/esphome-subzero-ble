@@ -111,6 +111,9 @@ void SubzeroHub::handle_disconnected(int reason) {
   end_session_(reason);
   release_encryption_();
   stalled_polls_ = 0;
+  // A power cut looks like this, and a restarted appliance pairs again.
+  if (reason == 0x08)
+    pairing_backoff_ms_ = 0;
   scheduler_->cancel_timeout(kTimeoutPairingRetry);
   link_encrypted_ = false;
   cccd_before_encryption_ = false;
@@ -595,8 +598,7 @@ void SubzeroHub::do_periodic_poll() {
            poll_miss_, fast_retries_, snapshot_age_s());
 }
 
-// A session that is up but never gets to poll is stuck: seen 2026-12-24 on a
-// dishwasher that sent nothing for four days, not even its session refresh.
+// Safety net for a session that is up but never gets to poll.
 void SubzeroHub::note_stalled_poll_() {
   if (!session_active_ || pairing_backoff_active_())
     return;
@@ -1224,6 +1226,11 @@ void SubzeroHub::press_connect() {
   subscribe_running_ = false;
   fast_reconnect_running_ = false;
   rediscovering_ = false;
+  // The state above belongs to a new link. On a live link nothing would start
+  // again: no poll and no session refresh (a dishwasher stood still for four
+  // days, 2026-12-24). Drop it; auto_connect brings it back.
+  if (transport_ != nullptr && transport_->connected())
+    transport_->disconnect();
 }
 
 void SubzeroHub::press_start_pairing() {

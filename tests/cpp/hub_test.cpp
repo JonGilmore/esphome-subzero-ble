@@ -1967,3 +1967,40 @@ TEST_F(TwoHubFixture, SecurityRequest_DoesNotStealGate) {
   scheduler_.advance_by(2 * SubzeroHub::kEncryptTimeoutMs);
   EXPECT_EQ(transport_.disconnect_count(), 0u);
 }
+
+// =============================================================================
+// Connect button and power cuts
+// =============================================================================
+
+TEST_F(HubFixture, PressConnect_OnLiveLinkReconnectsAndRecovers) {
+  hub_.set_stored_pin("12345");
+  run_to_ready_();
+  hub_.press_connect();
+  EXPECT_EQ(transport_.disconnect_count(), 1u)
+      << "Without a new link nothing polls or refreshes again.";
+  hub_.handle_disconnected(0x16);
+  transport_.set_connected(true);
+  run_to_ready_();
+  transport_.clear_writes();
+  hub_.do_periodic_poll();
+  EXPECT_TRUE(transport_.wrote_command_to(0x12, "get_async"));
+}
+
+TEST_F(HubFixture, PressConnect_WithoutLinkDoesNotDisconnect) {
+  transport_.set_connected(false);
+  hub_.press_connect();
+  EXPECT_EQ(transport_.disconnect_count(), 0u);
+}
+
+TEST_F(HubFixture, PairingBackoff_EndsAfterSupervisionTimeout) {
+  hub_.set_stored_pin("12345");
+  transport_.set_gatt_db(full_gatt_db());
+  hub_.handle_connected();
+  scheduler_.advance_by(500);
+  hub_.handle_auth_complete(false, 0x63, 0);
+  hub_.handle_disconnected(0x08); // the appliance lost power
+  transport_.set_connected(true);
+  hub_.handle_connected();
+  scheduler_.advance_by(1000);
+  EXPECT_EQ(transport_.encryption_request_count(), 2u);
+}
