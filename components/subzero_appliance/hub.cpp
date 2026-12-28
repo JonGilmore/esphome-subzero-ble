@@ -237,6 +237,7 @@ void SubzeroHub::handle_auth_complete(bool success, int fail_reason,
   if (success) {
     if (scheduler_ != nullptr)
       scheduler_->cancel_timeout(kTimeoutPairingRetry);
+    pairing_backoff_ms_ = 0;
     pairing_failed_ = false;
     link_encrypted_ = true;
     HUB_LOGI("ble", "[%s] Link encrypted (auth_mode=0x%02X: bond=%d mitm=%d)",
@@ -277,7 +278,11 @@ void SubzeroHub::handle_auth_complete(bool success, int fail_reason,
            "[%s] Pairing failed (reason=%d: %s). The link is not encrypted, "
            "so the appliance will refuse every command.",
            name_.c_str(), fail_reason, why);
-  publish_status_(std::string("Pairing failed (") + why + ")");
+  if (fail_reason == 0x63 && scheduler_ != nullptr) {
+    back_off_pairing_();
+  } else {
+    publish_status_(std::string("Pairing failed (") + why + ")");
+  }
   std::uint32_t retry_ms = kPairingFailedReconnectMs;
   // SMP 0x08 at the confirm check is how CONAPPWM fw 5.13 rejects full key
   // distribution. Switch to LTK-only for good and reconnect now: nothing
@@ -302,6 +307,8 @@ void SubzeroHub::handle_auth_complete(bool success, int fail_reason,
 // =============================================================================
 
 bool SubzeroHub::request_encryption_() {
+  if (pairing_backoff_active_())
+    return false;
   if (other_hub_encrypting_()) {
     HUB_LOGD("ble", "[%s] Another appliance is encrypting; waiting",
              name_.c_str());
@@ -312,6 +319,24 @@ bool SubzeroHub::request_encryption_() {
   scheduler_->set_timeout(kTimeoutEncrypt, kEncryptTimeoutMs,
                           [this]() { encryption_timeout_(); });
   return true;
+}
+
+void SubzeroHub::back_off_pairing_() {
+  pairing_backoff_ms_ =
+      pairing_backoff_ms_ == 0
+          ? kPairingBackoffMinMs
+          : std::min(pairing_backoff_ms_ * 2, kPairingBackoffMaxMs);
+  pairing_backoff_start_ms_ = scheduler_->now_ms();
+  const unsigned min = static_cast<unsigned>(pairing_backoff_ms_ / 60000);
+  HUB_LOGW("ble", "[%s] Pairing got no answer, next attempt in %u min",
+           name_.c_str(), min);
+  publish_status_("Appliance does not answer pairing, next attempt in " +
+                  std::to_string(min) + " min");
+}
+
+bool SubzeroHub::pairing_backoff_active_() const {
+  return pairing_backoff_ms_ != 0 &&
+         scheduler_->now_ms() - pairing_backoff_start_ms_ < pairing_backoff_ms_;
 }
 
 void SubzeroHub::release_encryption_() {
@@ -331,7 +356,7 @@ void SubzeroHub::encryption_timeout_() {
   HUB_LOGW("ble", "[%s] No encryption result after %u s, reconnecting",
            name_.c_str(), static_cast<unsigned>(kEncryptTimeoutMs / 1000));
   release_encryption_();
-  publish_status_("No answer to the encryption request, reconnecting...");
+  back_off_pairing_();
   if (transport_->connected())
     transport_->disconnect();
 }
@@ -552,7 +577,7 @@ void SubzeroHub::do_periodic_poll() {
 // A session that is up but never gets to poll is stuck: seen 2026-12-24 on a
 // dishwasher that sent nothing for four days, not even its session refresh.
 void SubzeroHub::note_stalled_poll_() {
-  if (!session_active_)
+  if (!session_active_ || pairing_backoff_active_())
     return;
   if (++stalled_polls_ < kMaxStalledPolls)
     return;
@@ -1154,6 +1179,7 @@ void SubzeroHub::rediscovery_finished_() {
 
 void SubzeroHub::press_connect() {
   release_encryption_();
+  pairing_backoff_ms_ = 0;
   phase_ = 0;
   clear_handles_();
   json_buf_.clear();
@@ -1268,6 +1294,7 @@ void SubzeroHub::press_reset_pairing() {
     scheduler_->cancel_timeout(kTimeoutSnapshotWatch);
   }
   release_encryption_();
+  pairing_backoff_ms_ = 0;
   pin_confirmed_ = false;
   clear_handles_();
   phase_ = 0;

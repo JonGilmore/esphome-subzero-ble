@@ -1707,7 +1707,7 @@ TEST_F(TwoHubFixture, Gate_FailureAndDisconnectRelease) {
   hub_.handle_connected();
   advance_both_(500);
   other_.handle_connected();
-  hub_.handle_auth_complete(false, 0x63, 0);
+  hub_.handle_auth_complete(false, 0x61, 0);
   advance_both_(1500);
   EXPECT_EQ(other_transport_.encryption_request_count(), 1u);
 
@@ -1763,7 +1763,7 @@ TEST_F(HubFixture, Encrypt_NoResultReconnects) {
   hub_.handle_connected();
   scheduler_.advance_by(500 + SubzeroHub::kEncryptTimeoutMs);
   EXPECT_EQ(transport_.disconnect_count(), 1u);
-  EXPECT_TRUE(any_status_contains("No answer to the encryption request"));
+  EXPECT_TRUE(any_status_contains("does not answer pairing"));
   EXPECT_FALSE(any_status_contains("Connected and polling"))
       << "Status must not claim a working link before encryption.";
 }
@@ -1831,4 +1831,78 @@ TEST_F(HubFixture, StalledPoll_IgnoresNormalDisconnect) {
   for (int i = 0; i < 3 * SubzeroHub::kMaxStalledPolls; i++)
     hub_.do_periodic_poll();
   EXPECT_EQ(transport_.disconnect_count(), 0u);
+}
+
+// =============================================================================
+// Back-off for an appliance that ignores pairing requests
+// =============================================================================
+
+TEST_F(HubFixture, PairingBackoff_DoublesAndResetsOnSuccess) {
+  hub_.set_stored_pin("12345");
+  transport_.set_gatt_db(full_gatt_db());
+  std::uint32_t wait = SubzeroHub::kPairingBackoffMinMs;
+  hub_.handle_connected();
+  scheduler_.advance_by(500);
+  std::size_t requests = 1;
+  for (int i = 0; i < 7; i++) {
+    ASSERT_EQ(transport_.encryption_request_count(), requests);
+    hub_.handle_auth_complete(false, 0x63, 0);
+    hub_.handle_disconnected(0x16);
+    transport_.set_connected(true);
+    hub_.handle_connected();
+    scheduler_.advance_by(wait - 2000);
+    EXPECT_EQ(transport_.encryption_request_count(), requests) << i;
+    scheduler_.advance_by(4000);
+    EXPECT_EQ(transport_.encryption_request_count(), ++requests) << i;
+    wait = std::min(wait * 2, SubzeroHub::kPairingBackoffMaxMs);
+  }
+  hub_.handle_auth_complete(true, 0, 0x01);
+  scheduler_.advance_by(3000);
+  hub_.handle_disconnected(0x08);
+  transport_.set_connected(true);
+  hub_.handle_connected();
+  scheduler_.advance_by(1000);
+  EXPECT_EQ(transport_.encryption_request_count(), requests + 1);
+}
+
+TEST_F(HubFixture, PairingBackoff_WaitIsNotAStalledPoll) {
+  hub_.set_stored_pin("12345");
+  transport_.set_gatt_db(full_gatt_db());
+  hub_.handle_connected();
+  scheduler_.advance_by(500);
+  hub_.handle_auth_complete(false, 0x63, 0);
+  hub_.handle_disconnected(0x16);
+  transport_.set_connected(true);
+  hub_.handle_connected();
+  const std::size_t before = transport_.disconnect_count();
+  for (int i = 0; i < 2 * SubzeroHub::kMaxStalledPolls; i++)
+    hub_.do_periodic_poll();
+  EXPECT_EQ(transport_.disconnect_count(), before);
+}
+
+TEST_F(TwoHubFixture, PairingBackoff_LeavesGateToOtherAppliance) {
+  hub_.handle_connected();
+  advance_both_(500);
+  hub_.handle_auth_complete(false, 0x63, 0);
+  hub_.handle_disconnected(0x16);
+  transport_.set_connected(true);
+  hub_.handle_connected();
+  advance_both_(5000);
+  other_.handle_connected();
+  advance_both_(500);
+  EXPECT_EQ(other_transport_.encryption_request_count(), 1u);
+}
+
+TEST_F(HubFixture, PairingBackoff_ConnectButtonTriesNow) {
+  hub_.set_stored_pin("12345");
+  transport_.set_gatt_db(full_gatt_db());
+  hub_.handle_connected();
+  scheduler_.advance_by(500);
+  hub_.handle_auth_complete(false, 0x63, 0);
+  hub_.handle_disconnected(0x16);
+  hub_.press_connect();
+  transport_.set_connected(true);
+  hub_.handle_connected();
+  scheduler_.advance_by(500);
+  EXPECT_EQ(transport_.encryption_request_count(), 2u);
 }

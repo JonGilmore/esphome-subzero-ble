@@ -132,7 +132,7 @@ Missed polls (`miss` in the log) are diagnostic only. They never force a reconne
 
 Bluedroid has one SMP (pairing) state machine for all links. If a second appliance asks for encryption during a pairing, the request is lost. If any link closes during a pairing, ESP-IDF stops the 30-second pairing timer (`smp_connect_callback()`), so a pairing with a silent appliance never ends and no other appliance on that ESP32 can encrypt. The log then shows `Write to handle ... refused (status=0x05: insufficient authentication)` for all of them.
 
-The integration therefore lets one appliance at a time ask for encryption, holds back a session refresh while another appliance encrypts, and reconnects if no result arrives in 35 seconds.
+The integration therefore lets one appliance at a time ask for encryption, holds back a session refresh while another appliance encrypts, and reconnects if no result arrives in 35 seconds. An appliance that does not answer pairing requests gets its next attempt after 1, 2, 4... up to 16 minutes, so it cannot block the others. The *Connect* button tries again at once.
 
 === Poll Stagger via `poll_offset`
 

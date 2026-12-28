@@ -161,6 +161,10 @@ public:
   static constexpr std::uint32_t kRefreshPostponeMs = 5 * 1000;
   // Reconnect after a failed pairing if the stack left the link up.
   static constexpr std::uint32_t kPairingFailedReconnectMs = 60 * 1000;
+  // An appliance that ignores pairing holds the gate for 30 s per attempt.
+  // Wait 1, 2, 4... minutes between attempts so the others get their turn.
+  static constexpr std::uint32_t kPairingBackoffMinMs = 60 * 1000;
+  static constexpr std::uint32_t kPairingBackoffMaxMs = 16 * 60 * 1000;
   // Poll ticks in a row that found a session up but could not poll.
   static constexpr int kMaxStalledPolls = 5;
   // Status text callback — connected to ${prefix}_debug.publish_state.
@@ -269,6 +273,9 @@ private:
     return encryption_owner_ != nullptr && encryption_owner_ != this;
   }
   void encryption_timeout_();
+  // The appliance did not answer; delays the next request_encryption_().
+  void back_off_pairing_();
+  bool pairing_backoff_active_() const;
   void note_stalled_poll_();
   // All hubs run on ESPHome's main loop, so this needs no lock.
   static SubzeroHub *encryption_owner_;
@@ -345,6 +352,9 @@ private:
   int fast_retries_ = 0;
   int poll_miss_ = 0;
   int stalled_polls_ = 0;
+  // 0 = no back-off. Kept across disconnects.
+  std::uint32_t pairing_backoff_ms_ = 0;
+  std::uint32_t pairing_backoff_start_ms_ = 0;
   bool debug_mode_ = false;
   esphome::subzero_protocol::PollVerb poll_verb_ =
       esphome::subzero_protocol::PollVerb::kGetAsync;
