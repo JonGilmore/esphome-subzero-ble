@@ -74,6 +74,9 @@ public:
   // ESP_GAP_BLE_AUTH_CMPL_EVT. On failure Status keeps the reason until
   // the link drops; the connection flow itself is unchanged.
   void handle_auth_complete(bool success, int fail_reason, int auth_mode);
+  // ESP_GAP_BLE_SEC_REQ_EVT: the appliance asked for security. ESPHome accepts,
+  // which can start a pairing that the hub did not request.
+  void handle_security_request();
   // ESP_GATTC_DIS_SRVC_CMPL_EVT: a discovery rebuilt the GATT cache.
   void handle_discovery_complete();
 
@@ -268,6 +271,7 @@ private:
   // ---- encryption gate: one appliance at a time per ESP32 ----
   // False while another hub encrypts; the caller tries again later.
   bool request_encryption_();
+  void hold_encryption_();
   void release_encryption_();
   bool other_hub_encrypting_() const {
     return encryption_owner_ != nullptr && encryption_owner_ != this;
@@ -352,6 +356,8 @@ private:
   int fast_retries_ = 0;
   int poll_miss_ = 0;
   int stalled_polls_ = 0;
+  // Encryption failures with the stored key since the last success.
+  int key_rejections_ = 0;
   // 0 = no back-off. Kept across disconnects.
   std::uint32_t pairing_backoff_ms_ = 0;
   std::uint32_t pairing_backoff_start_ms_ = 0;
@@ -369,7 +375,7 @@ private:
   // Set by disconnect_for_session_refresh_() immediately before the
   // disconnect call, consumed and cleared in handle_disconnected().
   // Marks the next disconnect as "by us, on purpose" so it doesn't
-  // count toward stale-bond detection (kStaleBondsThreshold). Without
+  // count toward stale-bond detection (kStaleHandlesThreshold). Without
   // this, two failed reconnects on top of a session refresh would
   // wrongly wipe the bond.
   bool intentional_disconnect_ = false;
@@ -446,7 +452,10 @@ private:
   static constexpr std::uint32_t kSubscribeInitialGetDelayMs = 1000;
   static constexpr std::uint32_t kSubmitPinPollDelayMs = 3000;
   static constexpr std::uint32_t kResetPairingDisconnectDelayMs = 1000;
-  static constexpr int kStaleBondsThreshold = 3;
+  // Drops in a row before the cached handles are discovered again.
+  static constexpr int kStaleHandlesThreshold = 3;
+  // Rejected keys in a row before the bond is removed.
+  static constexpr int kKeyRejectionLimit = 3;
   static constexpr std::uint32_t kVerbFallbackRetryDelayMs = 1000;
   static constexpr std::size_t kCommandChunkBytes = 20;
 };

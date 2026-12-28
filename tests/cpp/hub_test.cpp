@@ -437,25 +437,23 @@ TEST_F(HubFixture, Disconnect_AfterBond_AccumulatesFastRetries) {
   EXPECT_NE(hub_.d5_handle(), 0); // handles preserved for fast reconnect
 }
 
-TEST_F(HubFixture, Disconnect_ThreeFailures_TriggersBondClear) {
+TEST_F(HubFixture, Disconnect_ThreeFailures_DiscoversAgainButKeepsBond) {
   hub_.set_stored_pin("12345");
   transport_.set_gatt_db(full_gatt_db());
   hub_.handle_connected();
   scheduler_.advance_by(3000);
 
-  // Three disconnects without successful re-bond → stale bond.
+  // Drops do not prove that the stored key is bad, and an appliance that
+  // keeps its half of the bond can ignore a new pairing request.
   hub_.handle_disconnected();
   hub_.handle_disconnected();
   // After third disconnect, threshold reached.
   hub_.handle_disconnected();
-  EXPECT_EQ(transport_.remove_bond_count(), 1u);
+  EXPECT_EQ(transport_.remove_bond_count(), 0u);
   EXPECT_EQ(hub_.d5_handle(), 0);
   EXPECT_EQ(hub_.phase(), 0);
   EXPECT_EQ(hub_.fast_retries(), 0);
-  // The final status is "Disconnected" but the bond-clear message is
-  // published earlier in the same handler — assert it landed somewhere
-  // in the log.
-  EXPECT_TRUE(any_status_contains("Bond cleared"));
+  EXPECT_TRUE(any_status_contains("Repeated drops"));
 }
 
 // =============================================================================
@@ -1905,4 +1903,67 @@ TEST_F(HubFixture, PairingBackoff_ConnectButtonTriesNow) {
   hub_.handle_connected();
   scheduler_.advance_by(500);
   EXPECT_EQ(transport_.encryption_request_count(), 2u);
+}
+
+// =============================================================================
+// Stored key: removed only after the appliance rejects it repeatedly
+// =============================================================================
+
+TEST_F(HubFixture, Bond_RemovedAfterThreeKeyRejections) {
+  hub_.set_stored_pin("12345");
+  run_to_ready_();
+  hub_.handle_auth_complete(false, 0x61, 0);
+  hub_.handle_auth_complete(false, 0x61, 0);
+  EXPECT_EQ(transport_.remove_bond_count(), 0u);
+  hub_.handle_auth_complete(false, 0x61, 0);
+  EXPECT_EQ(transport_.remove_bond_count(), 1u);
+}
+
+TEST_F(HubFixture, Bond_SuccessResetsKeyRejections) {
+  hub_.set_stored_pin("12345");
+  run_to_ready_();
+  for (int i = 0; i < 4; i++) {
+    hub_.handle_auth_complete(false, 0x61, 0);
+    hub_.handle_auth_complete(false, 0x61, 0);
+    hub_.handle_auth_complete(true, 0, 0x01);
+  }
+  EXPECT_EQ(transport_.remove_bond_count(), 0u);
+}
+
+TEST_F(HubFixture, Bond_KeptOnTimeoutsAndInterruptedPairings) {
+  hub_.set_stored_pin("12345");
+  run_to_ready_();
+  for (int i = 0; i < 10; i++) {
+    hub_.handle_auth_complete(false, 0x63, 0);
+    hub_.handle_auth_complete(false, 0x66, 0);
+    hub_.handle_disconnected(0x08);
+  }
+  EXPECT_EQ(transport_.remove_bond_count(), 0u);
+}
+
+// =============================================================================
+// Security Request: a pairing that the appliance starts
+// =============================================================================
+
+TEST_F(TwoHubFixture, SecurityRequest_HoldsGateAndTimesOut) {
+  // Live capture 2026-12-28: a wine fridge asked for security during its
+  // back-off, and ESPHome started a pairing that no timer of ours covered.
+  hub_.handle_connected();
+  hub_.handle_security_request();
+  other_.handle_connected();
+  advance_both_(5000);
+  EXPECT_EQ(other_transport_.encryption_request_count(), 0u);
+  advance_both_(SubzeroHub::kEncryptTimeoutMs);
+  EXPECT_EQ(transport_.disconnect_count(), 1u);
+  EXPECT_EQ(other_transport_.encryption_request_count(), 1u);
+}
+
+TEST_F(TwoHubFixture, SecurityRequest_DoesNotStealGate) {
+  other_.handle_connected();
+  advance_both_(500);
+  ASSERT_EQ(other_transport_.encryption_request_count(), 1u);
+  hub_.handle_security_request();
+  other_.handle_auth_complete(true, 0, 0x01);
+  scheduler_.advance_by(2 * SubzeroHub::kEncryptTimeoutMs);
+  EXPECT_EQ(transport_.disconnect_count(), 0u);
 }

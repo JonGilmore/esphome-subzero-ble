@@ -39,6 +39,7 @@ from esphome.components import (
     binary_sensor,
     ble_client,
     button,
+    esp32,
     number,
     select,
     sensor,
@@ -1712,6 +1713,14 @@ async def to_code(config):
     parent_id = config[CONF_ID]
     type_ = config[CONF_TYPE]
     name = config[CONF_NAME]
+
+    # ESP-IDF deletes the stored key after any failed or interrupted pairing.
+    # Some appliances keep their half of the bond and then ignore a new pairing
+    # request, so a deleted key locks us out. The hub removes a bond itself once
+    # the appliance rejects the key.
+    esp32.add_idf_sdkconfig_option(
+        "CONFIG_BT_BLE_SMP_REMOVE_BOND_ON_PAIR_FAIL_AS_CENTRAL", False
+    )
 
     var = cg.new_Pvariable(parent_id)
     await cg.register_component(var, config)

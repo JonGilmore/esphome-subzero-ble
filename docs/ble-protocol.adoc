@@ -113,7 +113,7 @@ Keep `io_capability: keyboard_only` in the configuration.
 +
 NOTE: Sub-Zero's BLE module seems to only support Legacy Pairing, *not* BLE Secure Connections (LESC). Do not set `ESP_LE_AUTH_REQ_SC_MITM_BOND` - it causes pairing to silently fall back to "Just Works" with no passkey exchange.
 After the first successful bond, the keys are stored and reconnection is automatic.
-If the bond becomes stale (e.g. appliance-side timeout overnight), the integration detects repeated auth failures (3 attempts) and automatically clears the stale bond, then re-pairs from scratch.
+If the appliance rejects the stored key three times in a row, the integration removes the bond and pairs again.
 
 Key distribution:: The Pairing Request asks for LTK + IRK + CSRK first. With that, `szwcatfw_5.13` answers our Pairing Random with *Pairing Failed 0x08* (`auth fail reason=85`; ESP-IDF reports SMP reasons as 0x4D + the reason) and then refuses every D5/D6 write with ATT 0x0F (insufficient encryption); after that failure the integration reconnects at once and pairs that appliance with the *LTK only* (`ESP_BLE_ENC_KEY_MASK`) from then on. LTK-only cannot be the default: fw 2.27 modules (IW30R wine, a 2028 fridge) complete an LTK-only pairing and still send pushes, but ignore every command.
 +

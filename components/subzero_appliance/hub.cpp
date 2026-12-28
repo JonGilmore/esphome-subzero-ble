@@ -151,14 +151,13 @@ void SubzeroHub::handle_disconnected(int reason) {
                name_.c_str(), d5_handle_);
     } else {
       fast_retries_ += 1;
-      if (fast_retries_ >= kStaleBondsThreshold) {
-        HUB_LOGW("ble", "[%s] Stale bond (%d failures), clearing for re-pair",
+      if (fast_retries_ >= kStaleHandlesThreshold) {
+        HUB_LOGW("ble", "[%s] %d drops without data, discovering from scratch",
                  name_.c_str(), fast_retries_);
-        transport_->remove_bond();
         clear_handles_();
         phase_ = 0;
         fast_retries_ = 0;
-        publish_status_("Bond cleared, re-pairing on next connect...");
+        publish_status_("Repeated drops, starting over on next connect...");
       } else {
         HUB_LOGI("ble", "[%s] Disconnected (handles cached, d5=%d, retries=%d)",
                  name_.c_str(), d5_handle_, fast_retries_);
@@ -238,6 +237,7 @@ void SubzeroHub::handle_auth_complete(bool success, int fail_reason,
     if (scheduler_ != nullptr)
       scheduler_->cancel_timeout(kTimeoutPairingRetry);
     pairing_backoff_ms_ = 0;
+    key_rejections_ = 0;
     pairing_failed_ = false;
     link_encrypted_ = true;
     HUB_LOGI("ble", "[%s] Link encrypted (auth_mode=0x%02X: bond=%d mitm=%d)",
@@ -283,6 +283,14 @@ void SubzeroHub::handle_auth_complete(bool success, int fail_reason,
   } else {
     publish_status_(std::string("Pairing failed (") + why + ")");
   }
+  // Only a rejected key proves that the bond is bad. Drops and timeouts do not.
+  if (fail_reason == 0x61 && ++key_rejections_ >= kKeyRejectionLimit) {
+    key_rejections_ = 0;
+    HUB_LOGW("ble", "[%s] Stored key rejected %d times, removing the bond",
+             name_.c_str(), kKeyRejectionLimit);
+    if (transport_ != nullptr)
+      transport_->remove_bond();
+  }
   std::uint32_t retry_ms = kPairingFailedReconnectMs;
   // SMP 0x08 at the confirm check is how CONAPPWM fw 5.13 rejects full key
   // distribution. Switch to LTK-only for good and reconnect now: nothing
@@ -314,11 +322,24 @@ bool SubzeroHub::request_encryption_() {
              name_.c_str());
     return false;
   }
-  encryption_owner_ = this;
+  hold_encryption_();
   transport_->request_encryption(ltk_only_);
+  return true;
+}
+
+void SubzeroHub::hold_encryption_() {
+  encryption_owner_ = this;
   scheduler_->set_timeout(kTimeoutEncrypt, kEncryptTimeoutMs,
                           [this]() { encryption_timeout_(); });
-  return true;
+}
+
+void SubzeroHub::handle_security_request() {
+  HUB_LOGI("ble", "[%s] Appliance asked for security", name_.c_str());
+  // Bluedroid rejects the request if another appliance is pairing.
+  if (transport_ == nullptr || scheduler_ == nullptr || link_encrypted_ ||
+      other_hub_encrypting_())
+    return;
+  hold_encryption_();
 }
 
 void SubzeroHub::back_off_pairing_() {

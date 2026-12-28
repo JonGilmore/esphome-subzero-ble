@@ -139,6 +139,14 @@ void ApplianceBase::gap_event_handler(esp_gap_ble_cb_event_t event,
     return;
   }
 
+  if (event == ESP_GAP_BLE_SEC_REQ_EVT) {
+    if (this->parent() != nullptr &&
+        std::memcmp(param->ble_security.ble_req.bd_addr,
+                    this->parent()->get_remote_bda(), 6) == 0)
+      hub()->handle_security_request();
+    return;
+  }
+
   if (event == ESP_GAP_BLE_AUTH_CMPL_EVT) {
     if (this->parent() == nullptr)
       return;

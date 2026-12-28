@@ -306,7 +306,7 @@ TIP: Sub-Zero appliance BLE MAC addresses typically begin with `00:06:80`. You c
 | This is the reconnect timeout working as designed. The ESP32 will automatically reconnect.
 
 | *Auth failures overnight (auth fail reason=102)*
-| The BLE bond went stale. The integration automatically detects this after 3 consecutive failures, clears the old bond, and re-pairs. No action needed.
+| The link closed during encryption. The integration keeps the stored key and tries again. No action needed.
 
 | *Status sensor reads "Pairing failed (...)", or the log shows `auth fail reason=85`, and every sensor is unknown*
 | The appliance refused BLE pairing, so it ignores every command. Older versions failed this way with CONAPPWM modules on factory firmware `szwcatfw_5.13` and still showed "Connected and polling." (https://github.com/JonGilmore/esphome-subzero-ble/issues/106[#106]). Update the integration; if it continues, open an issue with the log.

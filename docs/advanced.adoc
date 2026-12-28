@@ -120,7 +120,7 @@ If you experience crashes (typically `__cxa_allocate_exception` -> `operator new
 [[reconnect-logic]]
 == Reconnect Logic
 
-The integration polls each bonded appliance every 60 seconds and gets every other change as a push. Two mechanisms keep the link healthy: a scheduled session refresh and stale-bond cleanup.
+The integration polls each bonded appliance every 60 seconds and gets every other change as a push. Two mechanisms keep the link healthy: a scheduled session refresh and a fast reconnect.
 
 === Session Refresh
 
@@ -151,12 +151,14 @@ If no snapshot arrives within 15 seconds of `get_async`, the integration sends u
 
 * `miss` - polls in a row with no response (diagnostic only)
 * `data_age` - seconds since the last full-state snapshot (`-1` before the first)
-* `retries` - fast-reconnect retry counter (0–3, bond clear at 3; see below)
+* `retries` - fast-reconnect retry counter (0-3, fresh discovery at 3; see below)
 * `Pairing rejected (status 302)` - the appliance refused `unlock_channel`, usually because its PIN rotated after a power cycle. Press *Start Pairing* and re-enter the PIN displayed on the appliance.
 
-=== Fast Reconnect + Bond Clear
+=== Fast Reconnect + Bond Handling
 
-Separately, when the BLE connection drops and `auto_connect: true` reconnects, the integration tracks `fast_retries`. If the reconnect fails three times in a row (common symptom: stale bond after an overnight timeout), the integration calls `esp_ble_remove_bond_device()`, clears all cached characteristic handles, and re-pairs from scratch on the next connect.
+Separately, when the BLE connection drops and `auto_connect: true` reconnects, the integration tracks `fast_retries`. After three drops in a row without data, it clears all cached characteristic handles and discovers them again on the next connect.
+
+The stored key survives drops, timeouts and failed pairings (`CONFIG_BT_BLE_SMP_REMOVE_BOND_ON_PAIR_FAIL_AS_CENTRAL` is set to `n`). Some appliances keep their half of the bond and ignore a new pairing request, so a deleted key can lock the ESP32 out. The integration removes the bond only after the appliance rejects the key three times in a row, or when you press *Reset Pairing*.
 
 === Tuning
 
