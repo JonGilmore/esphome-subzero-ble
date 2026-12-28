@@ -44,7 +44,11 @@ public:
   // and immediately call those setters.
   SubzeroHub() = default;
 
-  virtual ~SubzeroHub() = default;
+  // Must not touch scheduler_ or transport_: they can be gone already.
+  virtual ~SubzeroHub() {
+    if (encryption_owner_ == this)
+      encryption_owner_ = nullptr;
+  }
 
   // Configuration setters — must be called once at startup before any
   // BLE event is dispatched to the hub. The hub holds non-owning
@@ -147,6 +151,18 @@ public:
   // Limit for each wait of a fast reconnect that must discover again (for
   // encryption, then for the discovery). It subscribes anyway after that.
   static constexpr std::uint32_t kRediscoverTimeoutMs = 10 * 1000;
+  // Bluedroid has one SMP state machine for all links and gives up on a
+  // silent peer after 30 s. Any link that closes in that time frees the
+  // timer (smp_connect_callback), and SMP then stays busy for every
+  // appliance. Past this limit the hub drops its own link to clear it.
+  static constexpr std::uint32_t kEncryptTimeoutMs = 35 * 1000;
+  // How often a hub looks again while another appliance encrypts.
+  static constexpr std::uint32_t kEncryptGateRetryMs = 1000;
+  static constexpr std::uint32_t kRefreshPostponeMs = 5 * 1000;
+  // Reconnect after a failed pairing if the stack left the link up.
+  static constexpr std::uint32_t kPairingFailedReconnectMs = 60 * 1000;
+  // Poll ticks in a row that found a session up but could not poll.
+  static constexpr int kMaxStalledPolls = 5;
   // Status text callback — connected to ${prefix}_debug.publish_state.
   void set_status_callback(std::function<void(const std::string &)> cb) {
     status_cb_ = std::move(cb);
@@ -245,8 +261,21 @@ private:
   void subscribe_unlock_();
   void subscribe_initial_get_();
 
+  // ---- encryption gate: one appliance at a time per ESP32 ----
+  // False while another hub encrypts; the caller tries again later.
+  bool request_encryption_();
+  void release_encryption_();
+  bool other_hub_encrypting_() const {
+    return encryption_owner_ != nullptr && encryption_owner_ != this;
+  }
+  void encryption_timeout_();
+  void note_stalled_poll_();
+  // All hubs run on ESPHome's main loop, so this needs no lock.
+  static SubzeroHub *encryption_owner_;
+
   // ---- fast_reconnect stages ----
   void start_fast_reconnect_();
+  void fast_reconnect_encrypt_();
   void fast_reconnect_subscribe_();
   void rediscovery_finished_();
 
@@ -315,6 +344,7 @@ private:
   bool poll_ok_ = false;
   int fast_retries_ = 0;
   int poll_miss_ = 0;
+  int stalled_polls_ = 0;
   bool debug_mode_ = false;
   esphome::subzero_protocol::PollVerb poll_verb_ =
       esphome::subzero_protocol::PollVerb::kGetAsync;

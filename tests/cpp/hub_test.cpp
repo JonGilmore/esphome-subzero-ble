@@ -91,8 +91,10 @@ protected:
     // (immediate), schedules subscribe_unlock_ at +500.
     // +500ms → subscribe_unlock_, schedules subscribe_initial_get_ at +1000.
     // +1000ms → subscribe_initial_get_ → subscribe_running_=false.
-    // Total: 3000ms.
-    scheduler_.advance_by(3000);
+    // Total: 3000ms. A healthy link reports encryption after ~1 s.
+    scheduler_.advance_by(500);
+    hub_.handle_auth_complete(true, 0, 0x01);
+    scheduler_.advance_by(2500);
   }
 
   std::vector<GattDbEntry> full_gatt_db() {
@@ -1649,4 +1651,184 @@ TEST_F(HubFixture, Cccd_EncryptionStateResetsOnDisconnect) {
   transport_.clear_writes();
   hub_.handle_auth_complete(true, 0, 0x01);
   EXPECT_TRUE(transport_.wrote_command_to(26, std::string("\x01", 1)));
+}
+
+// =============================================================================
+// Encryption gate: Bluedroid has one SMP state machine for every link
+// =============================================================================
+
+namespace {
+
+// Two appliances on one ESP32.
+class TwoHubFixture : public HubFixture {
+protected:
+  void SetUp() override {
+    HubFixture::SetUp();
+    hub_.set_stored_pin("12345");
+    transport_.set_gatt_db(full_gatt_db());
+    other_.set_transport(&other_transport_);
+    other_.set_scheduler(&other_scheduler_);
+    other_.set_name("Other");
+    other_.set_stored_pin("54321");
+    other_transport_.set_connected(true);
+    other_transport_.set_gatt_db(full_gatt_db());
+  }
+
+  void advance_both_(std::uint32_t ms) {
+    for (std::uint32_t t = 0; t < ms; t += 100) {
+      scheduler_.advance_by(100);
+      other_scheduler_.advance_by(100);
+    }
+  }
+
+  MockBleTransport other_transport_;
+  FakeScheduler other_scheduler_;
+  TestHub other_;
+};
+
+} // namespace
+
+TEST_F(TwoHubFixture, Gate_SecondApplianceWaitsForFirst) {
+  hub_.handle_connected();
+  advance_both_(500);
+  ASSERT_EQ(transport_.encryption_request_count(), 1u);
+  other_.handle_connected();
+  advance_both_(5000);
+  EXPECT_EQ(other_transport_.encryption_request_count(), 0u)
+      << "SMP would answer SMP_BUSY and the request would be lost.";
+  EXPECT_EQ(other_transport_.write_count(), 0u);
+
+  hub_.handle_auth_complete(true, 0, 0x01);
+  advance_both_(SubzeroHub::kEncryptGateRetryMs);
+  EXPECT_EQ(other_transport_.encryption_request_count(), 1u);
+}
+
+TEST_F(TwoHubFixture, Gate_FailureAndDisconnectRelease) {
+  hub_.handle_connected();
+  advance_both_(500);
+  other_.handle_connected();
+  hub_.handle_auth_complete(false, 0x63, 0);
+  advance_both_(1500);
+  EXPECT_EQ(other_transport_.encryption_request_count(), 1u);
+
+  // The other hub now holds the gate; its drop frees it again.
+  hub_.handle_disconnected(0x16);
+  transport_.set_connected(true);
+  hub_.handle_connected();
+  advance_both_(1000);
+  EXPECT_EQ(transport_.encryption_request_count(), 1u);
+  other_.handle_disconnected(0x08);
+  advance_both_(SubzeroHub::kEncryptGateRetryMs);
+  EXPECT_EQ(transport_.encryption_request_count(), 2u);
+}
+
+TEST_F(TwoHubFixture, Gate_DestroyedOwnerReleases) {
+  {
+    TestHub temp;
+    MockBleTransport t;
+    FakeScheduler s;
+    t.set_connected(true);
+    t.set_gatt_db(full_gatt_db());
+    temp.set_transport(&t);
+    temp.set_scheduler(&s);
+    temp.handle_connected();
+    s.advance_by(500);
+    ASSERT_EQ(t.encryption_request_count(), 1u);
+  }
+  hub_.handle_connected();
+  advance_both_(500);
+  EXPECT_EQ(transport_.encryption_request_count(), 1u);
+}
+
+TEST_F(TwoHubFixture, SessionRefresh_WaitsWhileOtherApplianceEncrypts) {
+  // Live capture 2026-12-28: Back Fridge closed its link 9 s into the Wine
+  // Fridge pairing. That freed the SMP timer and SMP stayed busy for 18 min.
+  run_to_ready_();
+  scheduler_.advance_by(SubzeroHub::kSessionRefreshIntervalMs - 5000);
+  other_.handle_connected();
+  other_scheduler_.advance_by(500);
+  ASSERT_EQ(other_transport_.encryption_request_count(), 1u);
+  const std::size_t disc_before = transport_.disconnect_count();
+  scheduler_.advance_by(15000);
+  EXPECT_EQ(transport_.disconnect_count(), disc_before);
+
+  other_.handle_auth_complete(true, 0, 0x01);
+  scheduler_.advance_by(SubzeroHub::kRefreshPostponeMs);
+  EXPECT_EQ(transport_.disconnect_count(), disc_before + 1);
+}
+
+TEST_F(HubFixture, Encrypt_NoResultReconnects) {
+  hub_.set_stored_pin("12345");
+  transport_.set_gatt_db(full_gatt_db());
+  hub_.handle_connected();
+  scheduler_.advance_by(500 + SubzeroHub::kEncryptTimeoutMs);
+  EXPECT_EQ(transport_.disconnect_count(), 1u);
+  EXPECT_TRUE(any_status_contains("No answer to the encryption request"));
+  EXPECT_FALSE(any_status_contains("Connected and polling"))
+      << "Status must not claim a working link before encryption.";
+}
+
+TEST_F(HubFixture, Encrypt_LostEventKeepsLinkThatDeliversData) {
+  hub_.set_stored_pin("12345");
+  transport_.set_gatt_db(full_gatt_db());
+  hub_.handle_connected();
+  scheduler_.advance_by(3000);
+  const std::uint8_t frag[] = {'{'};
+  hub_.handle_d6_notify(frag, sizeof(frag));
+  scheduler_.advance_by(SubzeroHub::kEncryptTimeoutMs);
+  EXPECT_EQ(transport_.disconnect_count(), 0u);
+}
+
+TEST_F(HubFixture, Encrypt_LateResultSendsUnlockAndPollAgain) {
+  hub_.set_stored_pin("12345");
+  transport_.set_gatt_db(full_gatt_db());
+  hub_.handle_connected();
+  scheduler_.advance_by(3000); // everything so far went out unencrypted
+  transport_.clear_writes();
+  hub_.handle_auth_complete(true, 0, 0x01);
+  scheduler_.advance_by(1500);
+  EXPECT_TRUE(transport_.wrote_command_to(0x10, "unlock_channel"));
+  EXPECT_TRUE(transport_.wrote_command_to(0x12, "unlock_channel"));
+  EXPECT_TRUE(transport_.wrote_command_to(0x12, "get_async"));
+  EXPECT_TRUE(last_status_contains("Connected and polling."));
+  EXPECT_FALSE(hub_.subscribe_running());
+}
+
+TEST_F(HubFixture, Encrypt_FailureReconnectsIfLinkStaysUp) {
+  hub_.set_stored_pin("12345");
+  run_to_ready_();
+  hub_.handle_auth_complete(false, 0x61, 0);
+  scheduler_.advance_by(SubzeroHub::kPairingFailedReconnectMs);
+  EXPECT_EQ(transport_.disconnect_count(), 1u);
+}
+
+TEST_F(HubFixture, Encrypt_SuccessCancelsFailureReconnect) {
+  hub_.set_stored_pin("12345");
+  run_to_ready_();
+  hub_.handle_auth_complete(false, 0x61, 0);
+  hub_.handle_auth_complete(true, 0, 0x01);
+  scheduler_.advance_by(SubzeroHub::kPairingFailedReconnectMs);
+  EXPECT_EQ(transport_.disconnect_count(), 0u);
+}
+
+TEST_F(HubFixture, StalledPoll_ReconnectsAfterLimit) {
+  hub_.set_stored_pin("12345");
+  run_to_ready_();
+  transport_.set_connected(false); // no disconnect event reached the hub
+  for (int i = 1; i < SubzeroHub::kMaxStalledPolls; i++)
+    hub_.do_periodic_poll();
+  EXPECT_EQ(transport_.disconnect_count(), 0u);
+  hub_.do_periodic_poll();
+  EXPECT_EQ(transport_.disconnect_count(), 1u);
+  EXPECT_TRUE(last_status_contains("Connection stuck"));
+}
+
+TEST_F(HubFixture, StalledPoll_IgnoresNormalDisconnect) {
+  hub_.set_stored_pin("12345");
+  run_to_ready_();
+  transport_.set_connected(false);
+  hub_.handle_disconnected(0x08);
+  for (int i = 0; i < 3 * SubzeroHub::kMaxStalledPolls; i++)
+    hub_.do_periodic_poll();
+  EXPECT_EQ(transport_.disconnect_count(), 0u);
 }

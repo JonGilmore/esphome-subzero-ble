@@ -311,6 +311,9 @@ TIP: Sub-Zero appliance BLE MAC addresses typically begin with `00:06:80`. You c
 | *Status sensor reads "Pairing failed (...)", or the log shows `auth fail reason=85`, and every sensor is unknown*
 | The appliance refused BLE pairing, so it ignores every command. Older versions failed this way with CONAPPWM modules on factory firmware `szwcatfw_5.13` and still showed "Connected and polling." (https://github.com/JonGilmore/esphome-subzero-ble/issues/106[#106]). Update the integration; if it continues, open an issue with the log.
 
+| *All sensors are unknown, and the log shows `Write to handle ... refused (status=0x05: insufficient authentication)`*
+| The link is up but not encrypted. Versions up to v3.10.0 still showed "Connected and polling." in this state. Update the integration and use ESPHome 2026.11.0 or later: ESPHome 2026.10 is built on ESP-IDF 5.5.6, which loses bond keys (https://github.com/esphome/esphome/pull/22559[esphome#22559]). Then restart the ESP32. If the log still shows `SMP response timeout` for one appliance, that appliance does not answer pairing requests; switch it off at the breaker for a minute and let it reconnect.
+
 | *Most sensors stuck at "unknown" / Status sensor reads "Pairing required"*
 | The appliance returned `status: 302` to the unlock attempt. This usually means its PIN rotated - some appliances assign a new pairing key after a power cycle, factory reset, or when the official app re-pairs. Wake the appliance screen (open the door first if the display is inside the compartment), press the *Start Pairing* button for that appliance in HA, watch the display for the new 6-digit PIN, then enter it into the appliance's *PIN* text input in HA. The next poll cycle will pick up full state. (You'll also see `[szg:###]: [Appliance] Pairing rejected (status 302)` in the ESPHome logs.)
 

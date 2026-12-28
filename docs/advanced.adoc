@@ -128,6 +128,12 @@ About 18 minutes after each connect, the integration disconnects on purpose and 
 
 Missed polls (`miss` in the log) are diagnostic only. They never force a reconnect, because fw 8.5 appliances keep pushing data while their polls are silent.
 
+=== One Encryption at a Time
+
+Bluedroid has one SMP (pairing) state machine for all links. If a second appliance asks for encryption during a pairing, the request is lost. If any link closes during a pairing, ESP-IDF stops the 30-second pairing timer (`smp_connect_callback()`), so a pairing with a silent appliance never ends and no other appliance on that ESP32 can encrypt. The log then shows `Write to handle ... refused (status=0x05: insufficient authentication)` for all of them.
+
+The integration therefore lets one appliance at a time ask for encryption, holds back a session refresh while another appliance encrypts, and reconnects if no result arrives in 35 seconds.
+
 === Poll Stagger via `poll_offset`
 
 `poll_offset` (config field per appliance, default `0s`) delays the start of the appliance's 60-second poll cycle, so appliances that share an ESP32 do not poll at the same moment. It does not delay the connect sequence: subscribe, unlock and the first `get_async` always start right after the link comes up. Some fridges never answered when the first command came 15-30 seconds after the connect.
