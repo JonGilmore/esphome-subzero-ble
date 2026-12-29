@@ -120,13 +120,19 @@ If you experience crashes (typically `__cxa_allocate_exception` -> `operator new
 [[reconnect-logic]]
 == Reconnect Logic
 
-The integration polls each bonded appliance every 60 seconds and gets every other change as a push. Two mechanisms keep the link healthy: a scheduled session refresh and stale-bond cleanup.
+The integration polls each bonded appliance every 60 seconds and gets every other change as a push. Two mechanisms keep the link healthy: a scheduled session refresh and a fast reconnect.
 
 === Session Refresh
 
 About 18 minutes after each connect, the integration disconnects on purpose and reconnects through the fast path. This stays ahead of the ~20-25 minute unlock-session expiry seen on fw 8.5, where polls go silent but pushes continue. Set `session_refresh_interval` per appliance to change the interval, or `0s` to turn it off. Every refresh is a short gap in which pushes are lost, and only the full-state poll after the reconnect recovers them.
 
 Missed polls (`miss` in the log) are diagnostic only. They never force a reconnect, because fw 8.5 appliances keep pushing data while their polls are silent.
+
+=== One Encryption at a Time
+
+Bluedroid has one SMP (pairing) state machine for all links. If a second appliance asks for encryption during a pairing, the request is lost. If any link closes during a pairing, ESP-IDF stops the 30-second pairing timer (`smp_connect_callback()`), so a pairing with a silent appliance never ends and no other appliance on that ESP32 can encrypt. The log then shows `Write to handle ... refused (status=0x05: insufficient authentication)` for all of them.
+
+The integration therefore lets one appliance at a time ask for encryption, holds back a session refresh while another appliance encrypts, and reconnects if no result arrives in 35 seconds. An appliance that does not answer pairing requests gets its next attempt after 1, 2, 4... up to 16 minutes, so it cannot block the others. The wait ends early when the appliance loses power or you press *Connect*.
 
 === Poll Stagger via `poll_offset`
 
@@ -145,12 +151,14 @@ If no snapshot arrives within 15 seconds of `get_async`, the integration sends u
 
 * `miss` - polls in a row with no response (diagnostic only)
 * `data_age` - seconds since the last full-state snapshot (`-1` before the first)
-* `retries` - fast-reconnect retry counter (0–3, bond clear at 3; see below)
+* `retries` - fast-reconnect retry counter (0-3, fresh discovery at 3; see below)
 * `Pairing rejected (status 302)` - the appliance refused `unlock_channel`, usually because its PIN rotated after a power cycle. Press *Start Pairing* and re-enter the PIN displayed on the appliance.
 
-=== Fast Reconnect + Bond Clear
+=== Fast Reconnect + Bond Handling
 
-Separately, when the BLE connection drops and `auto_connect: true` reconnects, the integration tracks `fast_retries`. If the reconnect fails three times in a row (common symptom: stale bond after an overnight timeout), the integration calls `esp_ble_remove_bond_device()`, clears all cached characteristic handles, and re-pairs from scratch on the next connect.
+Separately, when the BLE connection drops and `auto_connect: true` reconnects, the integration tracks `fast_retries`. After three drops in a row without data, it clears all cached characteristic handles and discovers them again on the next connect.
+
+The stored key survives drops, timeouts and failed pairings (`CONFIG_BT_BLE_SMP_REMOVE_BOND_ON_PAIR_FAIL_AS_CENTRAL` is set to `n`). Some appliances keep their half of the bond and ignore a new pairing request, so a deleted key can lock the ESP32 out. The integration removes the bond only after the appliance rejects the key three times in a row, or when you press *Reset Pairing*.
 
 === Tuning
 

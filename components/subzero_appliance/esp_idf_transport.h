@@ -63,7 +63,11 @@ public:
                                    sizeof(keys));
     esp_ble_gap_set_security_param(ESP_BLE_SM_SET_RSP_KEY, &keys,
                                    sizeof(keys));
-    esp_ble_set_encryption(addr, ESP_BLE_SEC_ENCRYPT_MITM);
+    // The appliances report no input and no output, so their keys never have
+    // MITM protection. Asking for MITM with a stored key makes Bluedroid pair
+    // again on every reconnect; the official app encrypts with that key.
+    esp_ble_set_encryption(addr, has_stored_ltk_() ? ESP_BLE_SEC_ENCRYPT
+                                                   : ESP_BLE_SEC_ENCRYPT_MITM);
   }
 
   void remove_bond() override {
@@ -158,6 +162,20 @@ public:
   }
 
 private:
+  bool has_stored_ltk_() const {
+    int count = esp_ble_get_bond_device_num();
+    if (count <= 0)
+      return false;
+    std::vector<esp_ble_bond_dev_t> devices(count);
+    if (esp_ble_get_bond_device_list(&count, devices.data()) != ESP_OK)
+      return false;
+    for (int i = 0; i < count; i++) {
+      if (std::memcmp(devices[i].bd_addr, client_->get_remote_bda(), 6) == 0)
+        return (devices[i].bond_key.key_mask & ESP_BLE_ENC_KEY_MASK) != 0;
+    }
+    return false;
+  }
+
   esphome::ble_client::BLEClient *client_ = nullptr;
 };
 
