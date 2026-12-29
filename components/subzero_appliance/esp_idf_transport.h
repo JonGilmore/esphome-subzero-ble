@@ -42,11 +42,14 @@ public:
   }
 
   void set_reconnect_enabled(bool enabled) override {
-    // Do not touch a client that a ble_client switch turned off.
-    if (client_ == nullptr || (enabled ? !paused_ : !client_->enabled))
+    // Leaves BLEClient::enabled alone: that one belongs to the user's
+    // ble_client switch.
+    if (client_ == nullptr || enabled != paused_)
       return;
     paused_ = !enabled;
-    client_->set_enabled(enabled);
+    client_->set_auto_connect(enabled);
+    if (!enabled)
+      client_->disconnect();
   }
 
   void request_mtu() override {

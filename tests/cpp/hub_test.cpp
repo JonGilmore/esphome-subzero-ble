@@ -2024,6 +2024,21 @@ TEST_F(HubFixture, PairingBackoff_KeepsLinkClosedAndStatus) {
   EXPECT_TRUE(transport_.reconnect_enabled());
 }
 
+TEST_F(HubFixture, PairingBackoff_StatusSurvivesRepeatedDrops) {
+  hub_.set_stored_pin("12345");
+  transport_.set_gatt_db(full_gatt_db());
+  for (const char *wait : {"in 1 min", "in 2 min", "in 4 min"}) {
+    transport_.set_connected(true);
+    hub_.handle_connected();
+    scheduler_.advance_by(1000);
+    hub_.handle_auth_complete(false, 0x63, 0);
+    hub_.handle_disconnected(0x16);
+    EXPECT_TRUE(last_status_contains(wait));
+    scheduler_.advance_by(SubzeroHub::kPairingBackoffMaxMs);
+  }
+  EXPECT_EQ(hub_.d5_handle(), 0) << "The third drop starts over.";
+}
+
 TEST_F(HubFixture, PairingBackoff_AppliesToColdConnectWithoutD5) {
   hub_.set_stored_pin("12345");
   hub_.handle_connected(); // empty GATT db: D5 stays hidden

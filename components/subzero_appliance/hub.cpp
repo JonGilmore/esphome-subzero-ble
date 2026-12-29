@@ -158,7 +158,8 @@ void SubzeroHub::handle_disconnected(int reason) {
         clear_handles_();
         phase_ = 0;
         fast_retries_ = 0;
-        publish_status_("Repeated drops, starting over on next connect...");
+        if (!pairing_backoff_active_())
+          publish_status_("Repeated drops, starting over on next connect...");
       } else {
         HUB_LOGI("ble", "[%s] Disconnected (handles cached, d5=%d, retries=%d)",
                  name_.c_str(), d5_handle_, fast_retries_);
