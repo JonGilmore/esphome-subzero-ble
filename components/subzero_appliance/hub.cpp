@@ -611,6 +611,10 @@ void SubzeroHub::do_periodic_poll() {
   if (err != BleResult::kOk) {
     HUB_LOGW("szg", "[%s] D6 write failed (err=%d), forcing reconnect",
              name_.c_str(), static_cast<int>(err));
+    // Closing this link would stop the pairing timer of the other appliance;
+    // the next poll tries again.
+    if (other_hub_encrypting_())
+      return;
     publish_status_("Write failed, reconnecting...");
     transport_->disconnect();
     return;
@@ -629,7 +633,8 @@ void SubzeroHub::do_periodic_poll() {
 void SubzeroHub::note_stalled_poll_() {
   if (!session_active_ || pairing_backoff_active_())
     return;
-  if (++stalled_polls_ < kMaxStalledPolls)
+  // The next poll tick looks again if the other appliance is pairing.
+  if (++stalled_polls_ < kMaxStalledPolls || other_hub_encrypting_())
     return;
   HUB_LOGW("ble",
            "[%s] No poll possible for %d min (subscribe=%d, post_bond=%d, "

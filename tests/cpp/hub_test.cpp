@@ -1757,6 +1757,34 @@ TEST_F(TwoHubFixture, SessionRefresh_WaitsWhileOtherApplianceEncrypts) {
   EXPECT_EQ(transport_.disconnect_count(), disc_before + 1);
 }
 
+TEST_F(TwoHubFixture, PeriodicPoll_KeepsLinkWhileOtherApplianceEncrypts) {
+  run_to_ready_();
+  const std::size_t before = transport_.disconnect_count();
+  other_.handle_connected();
+  other_scheduler_.advance_by(500);
+  ASSERT_EQ(other_transport_.encryption_request_count(), 1u);
+  transport_.set_next_write_result(BleResult::kFailed);
+  hub_.do_periodic_poll();
+  EXPECT_EQ(transport_.disconnect_count(), before);
+  other_.handle_auth_complete(true, 0, 0x01);
+  hub_.do_periodic_poll();
+  EXPECT_EQ(transport_.disconnect_count(), before + 1);
+}
+
+TEST_F(TwoHubFixture, StalledPoll_WaitsWhileOtherApplianceEncrypts) {
+  run_to_ready_();
+  transport_.set_connected(false); // no disconnect event reached the hub
+  const std::size_t before = transport_.disconnect_count();
+  other_.handle_connected();
+  other_scheduler_.advance_by(500);
+  for (int i = 0; i < 2 * SubzeroHub::kMaxStalledPolls; i++)
+    hub_.do_periodic_poll();
+  EXPECT_EQ(transport_.disconnect_count(), before);
+  other_.handle_auth_complete(true, 0, 0x01);
+  hub_.do_periodic_poll();
+  EXPECT_EQ(transport_.disconnect_count(), before + 1);
+}
+
 TEST_F(HubFixture, Encrypt_NoResultReconnects) {
   hub_.set_stored_pin("12345");
   transport_.set_gatt_db(full_gatt_db());
