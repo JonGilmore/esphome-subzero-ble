@@ -41,6 +41,14 @@ public:
       client_->disconnect();
   }
 
+  void set_reconnect_enabled(bool enabled) override {
+    // Do not touch a client that a ble_client switch turned off.
+    if (client_ == nullptr || (enabled ? !paused_ : !client_->enabled))
+      return;
+    paused_ = !enabled;
+    client_->set_enabled(enabled);
+  }
+
   void request_mtu() override {
     if (client_ == nullptr)
       return;
@@ -177,6 +185,7 @@ private:
   }
 
   esphome::ble_client::BLEClient *client_ = nullptr;
+  bool paused_ = false;
 };
 
 } // namespace subzero_appliance

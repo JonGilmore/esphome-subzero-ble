@@ -259,6 +259,7 @@ private:
   void post_bond_post_encryption_();
   void post_bond_trigger_search_();
   void post_bond_poll_attempt_(int attempt);
+  void post_bond_no_d5_();
   void post_bond_giveup_();
 
   // ---- subscribe stages ----
@@ -277,8 +278,10 @@ private:
     return encryption_owner_ != nullptr && encryption_owner_ != this;
   }
   void encryption_timeout_();
-  // The appliance did not answer; delays the next request_encryption_().
+  // The appliance did not answer; keeps the link closed for the back-off.
   void back_off_pairing_();
+  void end_pairing_backoff_();
+  void disconnect_after_failed_pairing_();
   bool pairing_backoff_active_() const;
   void note_stalled_poll_();
   // All hubs run on ESPHome's main loop, so this needs no lock.

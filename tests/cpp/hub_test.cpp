@@ -245,7 +245,9 @@ TEST_F(HubFixture, ColdConnect_NoD5AfterTimeout_TriggersGiveupReconnect) {
   transport_.set_gatt_db({});
   hub_.handle_connected();
   // Advance through the entire ladder: 500ms + 1000ms + 500ms + 5s + 5s + 5s
-  scheduler_.advance_by(500 + 1000 + 500 + 5000 + 5000 + 5000);
+  scheduler_.advance_by(500);
+  hub_.handle_auth_complete(true, 0, 0x01);
+  scheduler_.advance_by(1000 + 500 + 5000 + 5000 + 5000);
   EXPECT_EQ(hub_.d5_handle(), 0);
   EXPECT_EQ(hub_.phase(), 1); // reset to 1 by giveup
   // Disconnect was requested.
@@ -1992,15 +1994,69 @@ TEST_F(HubFixture, PressConnect_WithoutLinkDoesNotDisconnect) {
   EXPECT_EQ(transport_.disconnect_count(), 0u);
 }
 
-TEST_F(HubFixture, PairingBackoff_EndsAfterSupervisionTimeout) {
+TEST_F(HubFixture, PairingBackoff_SurvivesSupervisionTimeout) {
+  // 0x08 is also plain RF loss, so it proves no restart.
   hub_.set_stored_pin("12345");
   transport_.set_gatt_db(full_gatt_db());
   hub_.handle_connected();
   scheduler_.advance_by(500);
   hub_.handle_auth_complete(false, 0x63, 0);
-  hub_.handle_disconnected(0x08); // the appliance lost power
-  transport_.set_connected(true);
-  hub_.handle_connected();
+  hub_.handle_disconnected(0x08);
+  scheduler_.advance_by(SubzeroHub::kPairingBackoffMinMs - 1000);
+  EXPECT_FALSE(transport_.reconnect_enabled());
   scheduler_.advance_by(1000);
-  EXPECT_EQ(transport_.encryption_request_count(), 2u);
+  EXPECT_TRUE(transport_.reconnect_enabled());
+}
+
+TEST_F(HubFixture, PairingBackoff_KeepsLinkClosedAndStatus) {
+  // Live capture 2026-12-28: a wine fridge asked for security on every
+  // connect and held SMP for 30 of every 39 s during its 16 min back-off.
+  hub_.set_stored_pin("12345");
+  transport_.set_gatt_db(full_gatt_db());
+  hub_.handle_connected();
+  hub_.handle_security_request();
+  scheduler_.advance_by(500 + SubzeroHub::kEncryptTimeoutMs);
+  EXPECT_FALSE(transport_.connected());
+  EXPECT_FALSE(transport_.reconnect_enabled());
+  hub_.handle_disconnected(0x16);
+  EXPECT_TRUE(last_status_contains("next attempt in 1 min"));
+  hub_.press_connect();
+  EXPECT_TRUE(transport_.reconnect_enabled());
+}
+
+TEST_F(HubFixture, PairingBackoff_AppliesToColdConnectWithoutD5) {
+  hub_.set_stored_pin("12345");
+  hub_.handle_connected(); // empty GATT db: D5 stays hidden
+  scheduler_.advance_by(30000);
+  EXPECT_EQ(transport_.disconnect_count(), 0u)
+      << "Discovery must not end a pending pairing.";
+  scheduler_.advance_by(500 + SubzeroHub::kEncryptTimeoutMs - 30000);
+  EXPECT_FALSE(transport_.reconnect_enabled());
+  EXPECT_TRUE(any_status_contains("does not answer pairing"));
+}
+
+TEST_F(HubFixture, Encrypt_LostEventStillReportsPolling) {
+  hub_.set_stored_pin("12345");
+  transport_.set_gatt_db(full_gatt_db());
+  hub_.handle_connected();
+  scheduler_.advance_by(3000);
+  ASSERT_TRUE(last_status_contains("waiting for encryption"));
+  const std::uint8_t ack[] = {'{'};
+  hub_.handle_d5_notify(ack, sizeof(ack));
+  scheduler_.advance_by(SubzeroHub::kEncryptTimeoutMs);
+  EXPECT_TRUE(last_status_contains("Connected and polling."));
+}
+
+TEST_F(TwoHubFixture, FailedPairing_KeepsLinkWhileOtherApplianceEncrypts) {
+  hub_.handle_connected();
+  advance_both_(500);
+  hub_.handle_auth_complete(false, 0x55, 0); // LTK-only retry after 500 ms
+  other_.handle_connected();
+  other_scheduler_.advance_by(500);
+  ASSERT_EQ(other_transport_.encryption_request_count(), 1u);
+  scheduler_.advance_by(3000);
+  EXPECT_EQ(transport_.disconnect_count(), 0u);
+  other_.handle_auth_complete(true, 0, 0x01);
+  scheduler_.advance_by(SubzeroHub::kEncryptGateRetryMs);
+  EXPECT_EQ(transport_.disconnect_count(), 1u);
 }
