@@ -44,7 +44,11 @@ public:
   // and immediately call those setters.
   SubzeroHub() = default;
 
-  virtual ~SubzeroHub() = default;
+  // Must not touch scheduler_ or transport_: they can be gone already.
+  virtual ~SubzeroHub() {
+    if (encryption_owner_ == this)
+      encryption_owner_ = nullptr;
+  }
 
   // Configuration setters — must be called once at startup before any
   // BLE event is dispatched to the hub. The hub holds non-owning
@@ -70,6 +74,9 @@ public:
   // ESP_GAP_BLE_AUTH_CMPL_EVT. On failure Status keeps the reason until
   // the link drops; the connection flow itself is unchanged.
   void handle_auth_complete(bool success, int fail_reason, int auth_mode);
+  // ESP_GAP_BLE_SEC_REQ_EVT: the appliance asked for security. ESPHome accepts,
+  // which can start a pairing that the hub did not request.
+  void handle_security_request();
   // ESP_GATTC_DIS_SRVC_CMPL_EVT: a discovery rebuilt the GATT cache.
   void handle_discovery_complete();
 
@@ -147,6 +154,22 @@ public:
   // Limit for each wait of a fast reconnect that must discover again (for
   // encryption, then for the discovery). It subscribes anyway after that.
   static constexpr std::uint32_t kRediscoverTimeoutMs = 10 * 1000;
+  // Bluedroid has one SMP state machine for all links and gives up on a
+  // silent peer after 30 s. Any link that closes in that time frees the
+  // timer (smp_connect_callback), and SMP then stays busy for every
+  // appliance. Past this limit the hub drops its own link to clear it.
+  static constexpr std::uint32_t kEncryptTimeoutMs = 35 * 1000;
+  // How often a hub looks again while another appliance encrypts.
+  static constexpr std::uint32_t kEncryptGateRetryMs = 1000;
+  static constexpr std::uint32_t kRefreshPostponeMs = 5 * 1000;
+  // Reconnect after a failed pairing if the stack left the link up.
+  static constexpr std::uint32_t kPairingFailedReconnectMs = 60 * 1000;
+  // An appliance that ignores pairing holds the gate for 30 s per attempt.
+  // Wait 1, 2, 4... minutes between attempts so the others get their turn.
+  static constexpr std::uint32_t kPairingBackoffMinMs = 60 * 1000;
+  static constexpr std::uint32_t kPairingBackoffMaxMs = 16 * 60 * 1000;
+  // Poll ticks in a row that found a session up but could not poll.
+  static constexpr int kMaxStalledPolls = 5;
   // Status text callback — connected to ${prefix}_debug.publish_state.
   void set_status_callback(std::function<void(const std::string &)> cb) {
     status_cb_ = std::move(cb);
@@ -236,6 +259,7 @@ private:
   void post_bond_post_encryption_();
   void post_bond_trigger_search_();
   void post_bond_poll_attempt_(int attempt);
+  void post_bond_no_d5_();
   void post_bond_giveup_();
 
   // ---- subscribe stages ----
@@ -245,8 +269,27 @@ private:
   void subscribe_unlock_();
   void subscribe_initial_get_();
 
+  // ---- encryption gate: one appliance at a time per ESP32 ----
+  // False while another hub encrypts; the caller tries again later.
+  bool request_encryption_();
+  void hold_encryption_();
+  void release_encryption_();
+  bool other_hub_encrypting_() const {
+    return encryption_owner_ != nullptr && encryption_owner_ != this;
+  }
+  void encryption_timeout_();
+  // The appliance did not answer; keeps the link closed for the back-off.
+  void back_off_pairing_();
+  void end_pairing_backoff_();
+  void disconnect_after_failed_pairing_();
+  bool pairing_backoff_active_() const;
+  void note_stalled_poll_();
+  // All hubs run on ESPHome's main loop, so this needs no lock.
+  static SubzeroHub *encryption_owner_;
+
   // ---- fast_reconnect stages ----
   void start_fast_reconnect_();
+  void fast_reconnect_encrypt_();
   void fast_reconnect_subscribe_();
   void rediscovery_finished_();
 
@@ -315,6 +358,12 @@ private:
   bool poll_ok_ = false;
   int fast_retries_ = 0;
   int poll_miss_ = 0;
+  int stalled_polls_ = 0;
+  // Encryption failures with the stored key since the last success.
+  int key_rejections_ = 0;
+  // 0 = no back-off. Kept across disconnects.
+  std::uint32_t pairing_backoff_ms_ = 0;
+  std::uint32_t pairing_backoff_start_ms_ = 0;
   bool debug_mode_ = false;
   esphome::subzero_protocol::PollVerb poll_verb_ =
       esphome::subzero_protocol::PollVerb::kGetAsync;
@@ -329,7 +378,7 @@ private:
   // Set by disconnect_for_session_refresh_() immediately before the
   // disconnect call, consumed and cleared in handle_disconnected().
   // Marks the next disconnect as "by us, on purpose" so it doesn't
-  // count toward stale-bond detection (kStaleBondsThreshold). Without
+  // count toward stale-bond detection (kStaleHandlesThreshold). Without
   // this, two failed reconnects on top of a session refresh would
   // wrongly wipe the bond.
   bool intentional_disconnect_ = false;
@@ -406,7 +455,10 @@ private:
   static constexpr std::uint32_t kSubscribeInitialGetDelayMs = 1000;
   static constexpr std::uint32_t kSubmitPinPollDelayMs = 3000;
   static constexpr std::uint32_t kResetPairingDisconnectDelayMs = 1000;
-  static constexpr int kStaleBondsThreshold = 3;
+  // Drops in a row before the cached handles are discovered again.
+  static constexpr int kStaleHandlesThreshold = 3;
+  // Rejected keys in a row before the bond is removed.
+  static constexpr int kKeyRejectionLimit = 3;
   static constexpr std::uint32_t kVerbFallbackRetryDelayMs = 1000;
   static constexpr std::size_t kCommandChunkBytes = 20;
 };

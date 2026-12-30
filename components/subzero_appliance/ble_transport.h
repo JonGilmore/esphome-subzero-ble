@@ -60,6 +60,9 @@ public:
   // Initiate disconnect (auto_connect will bring it back).
   virtual void disconnect() = 0;
 
+  // False closes the link and keeps it closed until the next true.
+  virtual void set_reconnect_enabled(bool enabled) = 0;
+
   // Request the GATT MTU negotiation. Sub-Zero firmwares accept up to
   // 244 bytes; default 23 fragments responses heavily.
   virtual void request_mtu() = 0;

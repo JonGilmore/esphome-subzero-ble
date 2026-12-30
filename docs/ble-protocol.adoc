@@ -79,12 +79,10 @@ The full handshake (identical across firmware versions and appliance types):
     |                                 |
     |<--- Service Discovery ----------|  (D5 not visible until after bonding)
     |                                 |
-    +---- Request Encryption -------->|  esp_ble_set_encryption(MITM)
+    +---- Request Encryption -------->|  first time: Pairing Request (Just Works)
+    |                                 |  later: LE Start Encryption, stored key
     |                                 |
-    |<--- Passkey Request ------------|  (6-digit PIN shown on appliance display)
-    +---- Passkey Reply ------------->|
-    |                                 |
-    |<--- Bond Complete (KEY_EVTs) ---|
+    |<--- Bond Complete (KEY_EVTs) ---|  (first time only)
     |                                 |
     +---- GATT Cache Refresh -------->|  esp_ble_gattc_cache_refresh()
     |                                 |
@@ -108,12 +106,14 @@ D5 needs its own `unlock_channel` write before the appliance accepts control com
 
 === Key Protocol Details
 
-BLE Security:: The appliance requires *Legacy Pairing with MITM protection and bonding*.
-The ESP32 must be configured with `IO_CAP_IN` (keyboard-only) so the user can enter the 6-digit passkey displayed on the appliance.
+BLE Security:: The appliance uses *Legacy Pairing with bonding*. In the app's HCI captures its Pairing Response reports IO capability 3 (no input, no output), so the pairing is "Just Works" and the key has no MITM protection. The 6-digit PIN is not a BLE passkey; it goes into `unlock_channel` on D5 and D6.
+Keep `io_capability: keyboard_only` in the configuration.
++
+*Pair once, then use the stored key.* The official app pairs one time and sends LE Start Encryption with the stored key on every later connect. The integration does the same (`ESP_BLE_SEC_ENCRYPT` when a bond exists). Up to v3.10.0 it always asked for `ESP_BLE_SEC_ENCRYPT_MITM`. A Just Works key can never satisfy that, so Bluedroid did a full new pairing on every session refresh, about 80 per day for each appliance.
 +
 NOTE: Sub-Zero's BLE module seems to only support Legacy Pairing, *not* BLE Secure Connections (LESC). Do not set `ESP_LE_AUTH_REQ_SC_MITM_BOND` - it causes pairing to silently fall back to "Just Works" with no passkey exchange.
 After the first successful bond, the keys are stored and reconnection is automatic.
-If the bond becomes stale (e.g. appliance-side timeout overnight), the integration detects repeated auth failures (3 attempts) and automatically clears the stale bond, then re-pairs from scratch.
+If the appliance rejects the stored key three times in a row, the integration removes the bond and pairs again.
 
 Key distribution:: The Pairing Request asks for LTK + IRK + CSRK first. With that, `szwcatfw_5.13` answers our Pairing Random with *Pairing Failed 0x08* (`auth fail reason=85`; ESP-IDF reports SMP reasons as 0x4D + the reason) and then refuses every D5/D6 write with ATT 0x0F (insufficient encryption); after that failure the integration reconnects at once and pairs that appliance with the *LTK only* (`ESP_BLE_ENC_KEY_MASK`) from then on. LTK-only cannot be the default: fw 2.27 modules (IW30R wine, a 2028 fridge) complete an LTK-only pairing and still send pushes, but ignore every command.
 +

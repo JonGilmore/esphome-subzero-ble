@@ -100,6 +100,11 @@ public:
     ++disconnect_count_;
     connected_ = false;
   }
+  void set_reconnect_enabled(bool enabled) override {
+    if (!enabled && connected_)
+      disconnect();
+    reconnect_enabled_ = enabled;
+  }
   void request_mtu() override { ++mtu_request_count_; }
   void request_encryption(bool ltk_only) override {
     ++encryption_request_count_;
@@ -145,6 +150,7 @@ public:
   const WriteCall &write_at(std::size_t i) const { return writes_.at(i); }
   std::size_t connect_count() const { return connect_count_; }
   std::size_t disconnect_count() const { return disconnect_count_; }
+  bool reconnect_enabled() const { return reconnect_enabled_; }
   std::size_t mtu_request_count() const { return mtu_request_count_; }
   std::size_t encryption_request_count() const {
     return encryption_request_count_;
@@ -192,6 +198,7 @@ public:
 
 private:
   bool connected_ = false;
+  bool reconnect_enabled_ = true;
   bool last_ltk_only_ = false;
   std::vector<WriteCall> writes_;
   std::vector<GattDbEntry> gatt_db_;

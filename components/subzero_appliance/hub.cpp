@@ -56,7 +56,11 @@ constexpr const char *kTimeoutSessionRefresh = "session_refresh";
 constexpr const char *kTimeoutSessionRefreshQuiet = "session_refresh_quiet";
 constexpr const char *kTimeoutSnapshotWatch = "snapshot_watch";
 constexpr const char *kTimeoutPairingRetry = "pairing_retry";
+constexpr const char *kTimeoutPairingResume = "pairing_resume";
+constexpr const char *kTimeoutEncrypt = "encrypt";
 } // namespace
+
+SubzeroHub *SubzeroHub::encryption_owner_ = nullptr;
 
 // =============================================================================
 // Lifecycle handlers — translated from the on_connect / on_disconnect /
@@ -106,6 +110,8 @@ void SubzeroHub::handle_disconnected(int reason) {
   if (transport_ == nullptr || scheduler_ == nullptr)
     return;
   end_session_(reason);
+  release_encryption_();
+  stalled_polls_ = 0;
   scheduler_->cancel_timeout(kTimeoutPairingRetry);
   link_encrypted_ = false;
   cccd_before_encryption_ = false;
@@ -146,14 +152,14 @@ void SubzeroHub::handle_disconnected(int reason) {
                name_.c_str(), d5_handle_);
     } else {
       fast_retries_ += 1;
-      if (fast_retries_ >= kStaleBondsThreshold) {
-        HUB_LOGW("ble", "[%s] Stale bond (%d failures), clearing for re-pair",
+      if (fast_retries_ >= kStaleHandlesThreshold) {
+        HUB_LOGW("ble", "[%s] %d drops without data, discovering from scratch",
                  name_.c_str(), fast_retries_);
-        transport_->remove_bond();
         clear_handles_();
         phase_ = 0;
         fast_retries_ = 0;
-        publish_status_("Bond cleared, re-pairing on next connect...");
+        if (!pairing_backoff_active_())
+          publish_status_("Repeated drops, starting over on next connect...");
       } else {
         HUB_LOGI("ble", "[%s] Disconnected (handles cached, d5=%d, retries=%d)",
                  name_.c_str(), d5_handle_, fast_retries_);
@@ -164,7 +170,9 @@ void SubzeroHub::handle_disconnected(int reason) {
     clear_handles_();
     HUB_LOGI("ble", "[%s] Disconnected", name_.c_str());
   }
-  publish_progress_("Disconnected");
+  // Keep the "next attempt in N min" status while the link stays closed.
+  if (!pairing_backoff_active_())
+    publish_progress_("Disconnected");
 }
 
 // esp_ble_auth_fail_rsn_t: 0x4E..0x5B are 0x4D + the SMP reason,
@@ -228,7 +236,12 @@ static const char *auth_fail_reason_str(int reason) {
 
 void SubzeroHub::handle_auth_complete(bool success, int fail_reason,
                                       int auth_mode) {
+  release_encryption_();
   if (success) {
+    if (scheduler_ != nullptr)
+      scheduler_->cancel_timeout(kTimeoutPairingRetry);
+    end_pairing_backoff_();
+    key_rejections_ = 0;
     pairing_failed_ = false;
     link_encrypted_ = true;
     HUB_LOGI("ble", "[%s] Link encrypted (auth_mode=0x%02X: bond=%d mitm=%d)",
@@ -250,11 +263,16 @@ void SubzeroHub::handle_auth_complete(bool success, int fail_reason,
                               [this]() { rediscovery_finished_(); });
       return;
     }
-    if (cccd_before_encryption_ && transport_ != nullptr && d5_handle_ > 0) {
+    if (cccd_before_encryption_ && transport_ != nullptr &&
+        scheduler_ != nullptr && d5_handle_ > 0) {
       cccd_before_encryption_ = false;
       HUB_LOGI("ble", "[%s] Resending CCCD writes after encryption",
                name_.c_str());
       write_cccds_();
+      // Every command sent before encryption was refused too.
+      subscribe_running_ = true;
+      scheduler_->set_timeout(kTimeoutSubscribeUnlock, kSubscribeUnlockDelayMs,
+                              [this]() { subscribe_unlock_(); });
     }
     return;
   }
@@ -264,7 +282,20 @@ void SubzeroHub::handle_auth_complete(bool success, int fail_reason,
            "[%s] Pairing failed (reason=%d: %s). The link is not encrypted, "
            "so the appliance will refuse every command.",
            name_.c_str(), fail_reason, why);
-  publish_status_(std::string("Pairing failed (") + why + ")");
+  if (fail_reason == 0x63 && scheduler_ != nullptr && transport_ != nullptr) {
+    back_off_pairing_();
+  } else {
+    publish_status_(std::string("Pairing failed (") + why + ")");
+  }
+  // Only a rejected key proves that the bond is bad. Drops and timeouts do not.
+  if (fail_reason == 0x61 && ++key_rejections_ >= kKeyRejectionLimit) {
+    key_rejections_ = 0;
+    HUB_LOGW("ble", "[%s] Stored key rejected %d times, removing the bond",
+             name_.c_str(), kKeyRejectionLimit);
+    if (transport_ != nullptr)
+      transport_->remove_bond();
+  }
+  std::uint32_t retry_ms = kPairingFailedReconnectMs;
   // SMP 0x08 at the confirm check is how CONAPPWM fw 5.13 rejects full key
   // distribution. Switch to LTK-only for good and reconnect now: nothing
   // pairs again on this link, so it would sit unencrypted until the next
@@ -273,14 +304,112 @@ void SubzeroHub::handle_auth_complete(bool success, int fail_reason,
     ltk_only_ = true;
     HUB_LOGW("ble", "[%s] Reconnecting to pair with the LTK only",
              name_.c_str());
-    if (scheduler_ != nullptr) {
-      scheduler_->set_timeout(
-          kTimeoutPairingRetry, kPairingRetryDelayMs, [this]() {
-            if (transport_ != nullptr && transport_->connected())
-              transport_->disconnect();
-          });
-    }
+    retry_ms = kPairingRetryDelayMs;
   }
+  if (scheduler_ != nullptr) {
+    scheduler_->set_timeout(kTimeoutPairingRetry, retry_ms,
+                            [this]() { disconnect_after_failed_pairing_(); });
+  }
+}
+
+void SubzeroHub::disconnect_after_failed_pairing_() {
+  if (transport_ == nullptr || !transport_->connected())
+    return;
+  // Closing this link would stop the pairing timer of the other appliance.
+  if (other_hub_encrypting_()) {
+    scheduler_->set_timeout(kTimeoutPairingRetry, kEncryptGateRetryMs,
+                            [this]() { disconnect_after_failed_pairing_(); });
+    return;
+  }
+  transport_->disconnect();
+}
+
+// =============================================================================
+// Encryption gate
+// =============================================================================
+
+bool SubzeroHub::request_encryption_() {
+  if (pairing_backoff_active_())
+    return false;
+  if (other_hub_encrypting_()) {
+    HUB_LOGD("ble", "[%s] Another appliance is encrypting; waiting",
+             name_.c_str());
+    return false;
+  }
+  hold_encryption_();
+  transport_->request_encryption(ltk_only_);
+  return true;
+}
+
+void SubzeroHub::hold_encryption_() {
+  encryption_owner_ = this;
+  scheduler_->set_timeout(kTimeoutEncrypt, kEncryptTimeoutMs,
+                          [this]() { encryption_timeout_(); });
+}
+
+void SubzeroHub::handle_security_request() {
+  HUB_LOGI("ble", "[%s] Appliance asked for security", name_.c_str());
+  // Bluedroid rejects the request if another appliance is pairing.
+  if (transport_ == nullptr || scheduler_ == nullptr || link_encrypted_ ||
+      other_hub_encrypting_())
+    return;
+  hold_encryption_();
+}
+
+void SubzeroHub::back_off_pairing_() {
+  pairing_backoff_ms_ =
+      pairing_backoff_ms_ == 0
+          ? kPairingBackoffMinMs
+          : std::min(pairing_backoff_ms_ * 2, kPairingBackoffMaxMs);
+  pairing_backoff_start_ms_ = scheduler_->now_ms();
+  const unsigned min = static_cast<unsigned>(pairing_backoff_ms_ / 60000);
+  HUB_LOGW("ble", "[%s] Pairing got no answer, next attempt in %u min",
+           name_.c_str(), min);
+  publish_status_("Appliance does not answer pairing, next attempt in " +
+                  std::to_string(min) + " min");
+  // The appliance asks for security on every connect and ESPHome accepts
+  // before the hub sees it, so only a closed link leaves SMP to the others.
+  transport_->set_reconnect_enabled(false);
+  scheduler_->set_timeout(kTimeoutPairingResume, pairing_backoff_ms_, [this]() {
+    transport_->set_reconnect_enabled(true);
+  });
+}
+
+void SubzeroHub::end_pairing_backoff_() {
+  pairing_backoff_ms_ = 0;
+  if (scheduler_ != nullptr)
+    scheduler_->cancel_timeout(kTimeoutPairingResume);
+  if (transport_ != nullptr)
+    transport_->set_reconnect_enabled(true);
+}
+
+bool SubzeroHub::pairing_backoff_active_() const {
+  return pairing_backoff_ms_ != 0 &&
+         scheduler_->now_ms() - pairing_backoff_start_ms_ < pairing_backoff_ms_;
+}
+
+void SubzeroHub::release_encryption_() {
+  if (encryption_owner_ != this)
+    return;
+  encryption_owner_ = nullptr;
+  if (scheduler_ != nullptr)
+    scheduler_->cancel_timeout(kTimeoutEncrypt);
+}
+
+void SubzeroHub::encryption_timeout_() {
+  // Data only arrives on an encrypted link, so only the event was lost.
+  if (session_d5_seen_ || session_d6_seen_) {
+    release_encryption_();
+    end_pairing_backoff_();
+    link_encrypted_ = true;
+    if (pin_confirmed_)
+      publish_status_("Connected and polling.");
+    return;
+  }
+  HUB_LOGW("ble", "[%s] No encryption result after %u s, reconnecting",
+           name_.c_str(), static_cast<unsigned>(kEncryptTimeoutMs / 1000));
+  release_encryption_();
+  back_off_pairing_();
 }
 
 void SubzeroHub::handle_discovery_complete() {
@@ -460,13 +589,12 @@ void SubzeroHub::do_periodic_poll() {
     return;
   if (!pin_confirmed_)
     return;
-  if (subscribe_running_ || post_bond_running_ || fast_reconnect_running_) {
+  if (subscribe_running_ || post_bond_running_ || fast_reconnect_running_ ||
+      d6_handle_ == 0 || !transport_->connected()) {
+    note_stalled_poll_();
     return;
   }
-  if (d6_handle_ == 0)
-    return;
-  if (!transport_->connected())
-    return;
+  stalled_polls_ = 0;
   if (poll_ok_) {
     poll_miss_ = 0;
   } else {
@@ -483,6 +611,10 @@ void SubzeroHub::do_periodic_poll() {
   if (err != BleResult::kOk) {
     HUB_LOGW("szg", "[%s] D6 write failed (err=%d), forcing reconnect",
              name_.c_str(), static_cast<int>(err));
+    // Closing this link would stop the pairing timer of the other appliance;
+    // the next poll tries again.
+    if (other_hub_encrypting_())
+      return;
     publish_status_("Write failed, reconnecting...");
     transport_->disconnect();
     return;
@@ -495,6 +627,24 @@ void SubzeroHub::do_periodic_poll() {
                ? "get"
                : "get_async",
            poll_miss_, fast_retries_, snapshot_age_s());
+}
+
+// Safety net for a session that is up but never gets to poll.
+void SubzeroHub::note_stalled_poll_() {
+  if (!session_active_ || pairing_backoff_active_())
+    return;
+  // The next poll tick looks again if the other appliance is pairing.
+  if (++stalled_polls_ < kMaxStalledPolls || other_hub_encrypting_())
+    return;
+  HUB_LOGW("ble",
+           "[%s] No poll possible for %d min (subscribe=%d, post_bond=%d, "
+           "fast_reconnect=%d, d6=%d, connected=%d), reconnecting",
+           name_.c_str(), stalled_polls_, subscribe_running_,
+           post_bond_running_, fast_reconnect_running_, d6_handle_,
+           transport_->connected());
+  stalled_polls_ = 0;
+  publish_status_("Connection stuck, reconnecting...");
+  transport_->disconnect();
 }
 
 // =============================================================================
@@ -511,11 +661,15 @@ void SubzeroHub::start_post_bond_() {
 }
 
 void SubzeroHub::post_bond_initial_() {
+  if (!request_encryption_()) {
+    scheduler_->set_timeout(kTimeoutPostBondInitial, kEncryptGateRetryMs,
+                            [this]() { post_bond_initial_(); });
+    return;
+  }
   update_handles_from_db_();
 
-  HUB_LOGI("ble", "[%s] D5 %s. Requesting encryption...", name_.c_str(),
+  HUB_LOGI("ble", "[%s] D5 %s. Encryption requested", name_.c_str(),
            d5_handle_ > 0 ? "found immediately" : "not yet visible");
-  transport_->request_encryption(ltk_only_);
   if (d5_handle_ > 0) {
     publish_status_("D5 found! Encrypting...");
   } else {
@@ -577,7 +731,18 @@ void SubzeroHub::post_bond_poll_attempt_(int attempt) {
         [this, attempt]() { post_bond_poll_attempt_(attempt + 1); });
     return;
   }
-  HUB_LOGW("ble", "[%s] No D5 after 20s. Reconnecting...", name_.c_str());
+  post_bond_no_d5_();
+}
+
+void SubzeroHub::post_bond_no_d5_() {
+  // Closing the link now would end this hub's pairing without a back-off, or
+  // stop the pairing timer of the other appliance.
+  if (encryption_owner_ != nullptr) {
+    scheduler_->set_timeout(kTimeoutPostBondPoll3, kEncryptGateRetryMs,
+                            [this]() { post_bond_no_d5_(); });
+    return;
+  }
+  HUB_LOGW("ble", "[%s] No D5 found. Reconnecting...", name_.c_str());
   publish_progress_("No D5 found. Reconnecting...");
   phase_ = 1;
   post_bond_giveup_();
@@ -776,6 +941,8 @@ void SubzeroHub::subscribe_initial_get_() {
   if (pairing_failed_) {
     HUB_LOGW("ble", "[%s] Polling without encryption - expect no data",
              name_.c_str());
+  } else if (!link_encrypted_) {
+    publish_progress_("Connected, waiting for encryption...");
   } else {
     publish_status_("Connected and polling.");
   }
@@ -806,6 +973,12 @@ void SubzeroHub::disconnect_for_session_refresh_() {
     return;
   if (!transport_->connected())
     return;
+  // Closing this link would stop the pairing timer of the other appliance.
+  if (other_hub_encrypting_()) {
+    scheduler_->set_timeout(kTimeoutSessionRefresh, kRefreshPostponeMs,
+                            [this]() { disconnect_for_session_refresh_(); });
+    return;
+  }
   HUB_LOGI(
       "ble",
       "[%s] Scheduled session refresh (%u min), reconnecting via fast path",
@@ -1026,12 +1199,19 @@ void SubzeroHub::notify_metrics_() {
 
 void SubzeroHub::start_fast_reconnect_() {
   fast_reconnect_running_ = true;
-  scheduler_->set_timeout(kTimeoutFastReconnect, 0, [this]() {
-    transport_->request_encryption(ltk_only_);
-    HUB_LOGI("ble", "[%s] Fast reconnect: encryption requested", name_.c_str());
-    scheduler_->set_timeout(kTimeoutFastReconnect, kFastReconnectEncryptDelayMs,
-                            [this]() { fast_reconnect_subscribe_(); });
-  });
+  scheduler_->set_timeout(kTimeoutFastReconnect, 0,
+                          [this]() { fast_reconnect_encrypt_(); });
+}
+
+void SubzeroHub::fast_reconnect_encrypt_() {
+  if (!request_encryption_()) {
+    scheduler_->set_timeout(kTimeoutFastReconnect, kEncryptGateRetryMs,
+                            [this]() { fast_reconnect_encrypt_(); });
+    return;
+  }
+  HUB_LOGI("ble", "[%s] Fast reconnect: encryption requested", name_.c_str());
+  scheduler_->set_timeout(kTimeoutFastReconnect, kFastReconnectEncryptDelayMs,
+                          [this]() { fast_reconnect_subscribe_(); });
 }
 
 void SubzeroHub::fast_reconnect_subscribe_() {
@@ -1064,6 +1244,8 @@ void SubzeroHub::rediscovery_finished_() {
 // =============================================================================
 
 void SubzeroHub::press_connect() {
+  release_encryption_();
+  end_pairing_backoff_();
   phase_ = 0;
   clear_handles_();
   json_buf_.clear();
@@ -1087,6 +1269,11 @@ void SubzeroHub::press_connect() {
   subscribe_running_ = false;
   fast_reconnect_running_ = false;
   rediscovering_ = false;
+  // The state above belongs to a new link. On a live link nothing would start
+  // again: no poll and no session refresh (a dishwasher stood still for four
+  // days, 2026-12-24). Drop it; auto_connect brings it back.
+  if (transport_ != nullptr && transport_->connected())
+    transport_->disconnect();
 }
 
 void SubzeroHub::press_start_pairing() {
@@ -1177,6 +1364,8 @@ void SubzeroHub::press_reset_pairing() {
     scheduler_->cancel_timeout(kTimeoutSessionRefresh);
     scheduler_->cancel_timeout(kTimeoutSnapshotWatch);
   }
+  release_encryption_();
+  end_pairing_backoff_();
   pin_confirmed_ = false;
   clear_handles_();
   phase_ = 0;
